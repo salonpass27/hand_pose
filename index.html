@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 城市手勢溝通器 Pro</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        .video-container { position: relative; width: 100%; max-width: 600px; transform: scaleX(-1); }
+        #output_canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+        #video { width: 100%; border-radius: 1rem; background: #000; }
+    </style>
+</head>
+<body class="bg-gray-900 text-white min-h-screen p-4 flex flex-col items-center">
+
+    <div class="w-full max-w-2xl">
+        <header class="text-center mb-6">
+            <h1 class="text-3xl font-extrabold text-blue-400">文明手勢翻譯</h1>
+            <p class="text-gray-400">修正版：手心手背精確判定</p>
+        </header>
+
+        <div class="video-container mx-auto shadow-2xl border-4 border-gray-700 rounded-2xl overflow-hidden">
+            <video id="video" autoplay playsinline></video>
+            <canvas id="output_canvas"></canvas>
+        </div>
+
+        <div class="mt-6">
+            <div class="bg-gray-800 p-6 rounded-xl border-l-8 border-blue-500 shadow-lg">
+                <div class="text-sm text-blue-300 font-mono mb-1 tracking-widest uppercase">翻譯結果</div>
+                <div id="translation-text" class="text-4xl font-bold tracking-tight text-white transition-all">等待偵測...</div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const videoElement = document.getElementById('video');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const translationText = document.getElementById('translation-text');
+        
+        let lastSpeak = "";
+
+        function speak(text) {
+            if (lastSpeak === text || text === "請展示手勢" || text.includes("⚠️")) return; 
+            window.speechSynthesis.cancel();
+            const utterance = new SpeechSynthesisUtterance(text.split('(')[0]);
+            utterance.lang = 'zh-TW';
+            window.speechSynthesis.speak(utterance);
+            lastSpeak = text;
+        }
+
+        function onResults(results) {
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+                    const landmarks = results.multiHandLandmarks[i];
+                    const rawLabel = results.multiHandedness[i].label; // "Left" (實為右手) 或 "Right" (實為左手)
+                    const handLabel = rawLabel === "Left" ? "右手" : "左手";
+
+                    // 1. 基礎手指開合狀態計算
+                    const indexOpen = landmarks[8].y < landmarks[6].y;
+                    const middleOpen = landmarks[12].y < landmarks[10].y;
+                    const ringOpen = landmarks[16].y < landmarks[14].y;
+                    const pinkyOpen = landmarks[20].y < landmarks[18].y;
+
+                    // 2. 幾何特徵計算 (供所有邏輯使用)
+                    const palmWidth = Math.abs(landmarks[2].x - landmarks[17].x); // 拇指根到小指根的投影寬度
+                    // 食指根到小指根的投影寬度 (判斷側面更準確)
+                    const knucleWidth = Math.abs(landmarks[5].x - landmarks[17].x); 
+                    
+                    const dx = landmarks[4].x - landmarks[8].x;
+                    const dy = landmarks[4].y - landmarks[8].y;
+                    const distance = Math.sqrt(dx * dx + dy * dy);
+
+                    // =========================================================
+                    // --- 核心優化：空間判定 (只影響骨架顏色，不影響手勢判定) ---
+                    // =========================================================
+                    
+                    // A. 側面判定 (isSide)：
+                    // 只要 knuckleWidth (食指根MCP5 到 小指根MCP17) 夠窄，就是側面
+                    // 閾值 0.04 是一個穩定值，對應你上傳的兩張圖
+                    const isSide = knucleWidth < 0.04; 
+
+                    // B. 正反手判定 (isBack)：
+                    // 在不是側面的前提下，利用拇指位置抓出正反手 (邏輯已針對鏡像校正)
+                    let isBack = false;
+                    if (!isSide) {
+                        if (handLabel === "右手") {
+                            // 右手手背朝前：拇指根(#2).x < 小指根(#17).x (在鏡像畫面左邊)
+                            isBack = landmarks[2].x < landmarks[17].x;
+                        } else {
+                            // 左手手背朝前：拇指根(#2).x > 小指根(#17).x (在鏡像畫面右邊)
+                            isBack = landmarks[2].x > landmarks[17].x;
+                        }
+                    }
+
+                    // C. 決定語音/顯示文字，以及骨架顏色
+                    let skeletonColor = '#3B82F6'; // 預設：手心 (藍色)
+                    let handFaceText = "(手心)";
+
+                    if (isSide) {
+                        skeletonColor = '#EF4444'; // 側面：紅色 (包含你圖中握拳或讚的側面)
+                        handFaceText = "(側面)";
+                    } else if (isBack) {
+                        skeletonColor = '#9CA3AF'; // 手背：灰色
+                        handFaceText = "(手背)";
+                    }
+
+                    // --- 大拇指判定 (根據正反面調整開合邏輯，維持原樣) ---
+                    let thumbOpen = false;
+                    if (handLabel === "右手") {
+                        thumbOpen = isBack ? (landmarks[4].x < landmarks[3].x) : (landmarks[4].x > landmarks[3].x);
+                    } else {
+                        thumbOpen = isBack ? (landmarks[4].x > landmarks[3].x) : (landmarks[4].x < landmarks[3].x);
+                    }
+
+                    let result = "";
+
+                    // =========================================================
+                    // --- 手勢辨識邏輯鏈 (功能全數不變) ---
+                    // =========================================================
+
+                    // 1. 不雅手勢馬賽克
+                    if (middleOpen && !indexOpen && !ringOpen && !pinkyOpen) {
+                        result = `⚠️ ${handLabel}：偵測到不雅手勢 ⚠️`;
+                        let minX = canvasElement.width, minY = canvasElement.height, maxX = 0, maxY = 0;
+                        landmarks.forEach(p => {
+                            const px = p.x * canvasElement.width; const py = p.y * canvasElement.height;
+                            minX = Math.min(minX, px); minY = Math.min(minY, py);
+                            maxX = Math.max(maxX, px); maxY = Math.max(maxY, py);
+                        });
+                        const bX = Math.max(0, minX - 40); const bY = Math.max(0, minY - 40);
+                        const bW = Math.min(canvasElement.width - bX, (maxX - minX) + 80);
+                        const bH = Math.min(canvasElement.height - bY, (maxY - minY) + 80);
+                        const mSize = 20; 
+                        for (let y = 0; y < bH; y += mSize) {
+                            for (let x = 0; x < bW; x += mSize) {
+                                const pX = Math.floor(bX + x); const pY = Math.floor(bY + y);
+                                const pData = canvasCtx.getImageData(pX, pY, 1, 1).data;
+                                canvasCtx.fillStyle = `rgb(${pData[0]}, ${pData[1]}, ${pData[2]})`;
+                                canvasCtx.fillRect(pX, pY, mSize, mSize);
+                            }
+                        }
+                        translationText.innerText = result;
+                        continue; 
+                    }
+      
+                    // 2. 讚！判定 (加入 !pinkyOpen 排除 6 的干擾)
+                    else if (landmarks[4].y < (landmarks[5].y - 0.05) && landmarks[4].y < landmarks[8].y && landmarks[4].y < landmarks[12].y && !pinkyOpen) {
+                        result = `${handLabel}：讚哦！`;
+                    }
+                    else if (!isSide && !isBack && distance < 0.05 && middleOpen && ringOpen && pinkyOpen) {
+                        result = `${handLabel}：OK (沒問題)`;
+                    }
+
+                    // 4. 0 的判定：側面圓圈 (维持原判定，但顯示名稱改一下)
+                    else if (isSide && distance < 0.06 && !middleOpen && !ringOpen && !pinkyOpen) {
+                        result = `${handLabel}：側手圓圈`; // 這裡是原本的「0」
+                    }
+                    
+                    // --- 核心邏輯鏈修正：指人 (你) vs 1 (極嚴格版) ---
+
+                    else if (indexOpen && !middleOpen && !ringOpen && !pinkyOpen && !thumbOpen) {
+                    // 1. 食指的垂直高度（食指根 5 到 食指尖 8 的 Y 軸差）
+                    const indexVerticalHeight = landmarks[5].y - landmarks[8].y; 
+    
+                    // 2. 基準：手掌的高度（手腕 0 到 中指根 9 的 Y 軸差）
+                    const palmHeight = Math.abs(landmarks[9].y - landmarks[0].y);
+
+                    // --- 判定邏輯 ---
+
+                    // A. 指前面 (你)：食指投影非常短
+                    if (indexVerticalHeight < palmHeight * 0.25) {
+                    result = `${handLabel}：指人 (你)`;} 
+                    // B. 數字 1：食指必須伸得極長、極直
+                    // 將門檻提高到 0.95 甚至 1.0 (代表食指露出的長度要跟手掌一樣長才算)
+                    else if (indexVerticalHeight > palmHeight * 0.85) {
+                    result = `${handLabel}：1`;}
+                    // C. 緩衝區：介於兩者之間時，不輕易判定為 1
+                    else {result = `${handLabel}指人 (你)`;}}
+
+
+
+                    // 6. 數字判定 2-9 (維持原判定)
+                    else if (indexOpen && middleOpen && !ringOpen && !pinkyOpen && !thumbOpen) result = `${handLabel}：2 / 耶~`;
+                    else if (indexOpen && middleOpen && ringOpen && !pinkyOpen && !thumbOpen) result = `${handLabel}：3`;
+                    else if (indexOpen && middleOpen && ringOpen && pinkyOpen && !thumbOpen) result = `${handLabel}：4`;
+                    else if (indexOpen && middleOpen && ringOpen && pinkyOpen && thumbOpen) result = `${handLabel}：5`;
+                    else if (thumbOpen && pinkyOpen && !indexOpen && !middleOpen && !ringOpen) {result = `${handLabel}：6`;}
+                    else if (thumbOpen && indexOpen && !middleOpen && !ringOpen && !pinkyOpen) result = `${handLabel}：7`;
+                    else if (thumbOpen && indexOpen && middleOpen && !ringOpen && !pinkyOpen) result = `${handLabel}：8`;
+                    else if (thumbOpen && indexOpen && middleOpen && ringOpen && !pinkyOpen) result = `${handLabel}：9`;
+
+                    // 7. 握拳判定：區分 10 (手心) 與 加油 (手背)
+                    else if (!indexOpen && !middleOpen && !ringOpen && !pinkyOpen && !thumbOpen && palmWidth >= 0.05) {
+                    // 根據之前修正的 isBack 邏輯：isBack 為 true 是手背，false 是手心
+                    if (isBack) {
+                    result = `${handLabel}：加油 (手背)`;
+                    } else {
+                    result = `${handLabel}：10 / 好的 (手心)`;
+                    }
+                    }
+                    else {
+                    // 當沒有特定手勢時，顯示當前手的狀態 (包含側手的紅色判定)
+                    result = `${handLabel}辨識中... ${handFaceText}`;}
+
+                    translationText.innerText = result;
+                    speak(result);
+
+                    // =========================================================
+                    // --- 繪製骨架 (使用動態決定的 skeletonColor) ---
+                    // =========================================================
+                    // 側面->紅色，手背->灰色，手心->藍色
+                    //drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, {color: skeletonColor, lineWidth: 4});
+                    //drawLandmarks(canvasCtx, landmarks, {color: '#FFFFFF', lineWidth: 1, radius: 3});
+                }
+            } else {
+                translationText.innerText = "請展示手勢";
+                lastSpeak = "";
+            }
+            canvasCtx.restore();
+        }
+
+        const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
+        hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.7, minTrackingConfidence: 0.7 });
+        hands.onResults(onResults);
+
+        async function setupCamera() {
+            const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 } });
+            videoElement.srcObject = stream;
+            videoElement.onloadedmetadata = () => {
+                canvasElement.width = videoElement.videoWidth;
+                canvasElement.height = videoElement.videoHeight;
+                mainLoop();
+            };
+        }
+        async function mainLoop() {
+            await hands.send({image: videoElement});
+            requestAnimationFrame(mainLoop);
+        }
+        setupCamera();
+    </script>
+</body>
+</html>
